@@ -52,7 +52,7 @@ STRONG_FINANCE_RE = re.compile(
     r"econometric\w*|backtest\w*|alpha signal\w*)\b",
     re.IGNORECASE)
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 DEFAULT_ROOT_NAME = "quant-finance-library"
 ARXIV_API = "https://export.arxiv.org/api/query"
 ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -1345,6 +1345,21 @@ def mount_storage(lib, password="", dry_run=False, quiet=False):
         log("挂载: %s" % shown)
     try:
         os.makedirs(mount_point, exist_ok=True)
+    except PermissionError as exc:
+        # 重启后 /Volumes/<share> 挂载点整个消失，普通用户无权补建目录：Finder 兜底
+        if sys.platform != "darwin":
+            return False, "无法创建挂载点 %s（%s）；请在终端用有权限的用户执行，或改 --mount-point" % (
+                mount_point, exc)
+        if not quiet:
+            log("无权创建挂载点 %s，改用 Finder 连接兜底…" % mount_point)
+        ok, msg = finder_smb_mount(host, share)
+        if not ok:
+            return False, ("无法创建挂载点 %s（%s），Finder 兜底也失败：%s；"
+                           "或改 --mount-point 到用户目录" % (mount_point, exc, msg))
+        if msg != mount_point:
+            return False, ("Finder 兜底挂到了 %s，与配置的挂载点 %s 不一致；"
+                           "请把 mount_point 改为该路径" % (msg, mount_point))
+        return True, "Finder 兜底挂载 %s -> %s" % ("//%s/%s" % (host, share), mount_point)
     except Exception as exc:
         return False, "无法创建挂载点 %s（%s）；请在终端用有权限的用户执行，或改 --mount-point" % (
             mount_point, exc)
@@ -1358,6 +1373,42 @@ def mount_storage(lib, password="", dry_run=False, quiet=False):
     if not is_mounted(mount_point):
         return False, "命令返回成功但 %s 没有出现在 mount 列表里" % mount_point
     return True, "已挂载 %s -> %s" % ("//%s/%s" % (host, share), mount_point)
+
+
+def _smb_mount_path(host, share):
+    """在 mount 输出里找 //host/share 的实际挂载路径（设备名可能带 user@）。"""
+    dev = "%s/%s" % (host, share)
+    try:
+        out = subprocess.run(["mount"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        if " on " not in line:
+            continue
+        dev_part, rest = line.split(" on ", 1)
+        if dev_part.split("@")[-1].rstrip("/").lower() == dev.lower():
+            return rest.split(" (", 1)[0].strip()
+    return None
+
+
+def finder_smb_mount(host, share, timeout=60):
+    """挂载点丢失且普通用户无权在 /Volumes 建目录（重启后常见）时的兜底：
+    走 Finder 连接，由系统创建挂载点并用钥匙串凭据挂载。返回 (ok, 实际挂载路径)。"""
+    path = _smb_mount_path(host, share)
+    if path:
+        return True, path
+    url = "smb://%s/%s" % (host, share)
+    try:
+        subprocess.run(["open", url], capture_output=True, text=True, timeout=30)
+    except Exception as exc:
+        return False, "open %s 失败: %s" % (url, exc)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        path = _smb_mount_path(host, share)
+        if path:
+            return True, path
+        time.sleep(2)
+    return False, "等待 %d 秒后 %s 仍未出现在挂载列表" % (timeout, url)
 
 
 def unmount_force(mount_point):
@@ -1968,56 +2019,75 @@ def cmd_harvest(args):
         if name == "crossref" and args.per_journal:
             lib.cfg[name]["per_journal"] = int(args.per_journal)
 
+        def process_chunk(lo, recs):
+            """入库 + 下载一个分片；返回是否因预算截断未完成（不标记完成）。"""
+            key = "%s:%s" % (name, lo.strftime("%Y%m%d"))
+            fresh = pdfs = 0
+            truncated = False
+            for rec in recs:
+                pid, is_new = upsert(conn, rec)
+                if is_new:
+                    fresh += 1
+                    write_sidecar(lib, pid, rec)
+                want_pdf = policy == "all" or policy == name
+                if pdf_budget and totals["pdf"] + pdfs >= pdf_budget:
+                    want_pdf = False
+                    truncated = True
+                if want_pdf and rec.get("pdf_url"):
+                    rel, outcome, why = download_pdf(
+                        lib, http, conn, pid, rec,
+                        float((lib.cfg.get(name) or {}).get("pdf_delay", 1.0)),
+                        int(lib.cfg.get("max_pdf_mb", 60)))
+                    if outcome == "pdf":
+                        if why != "cached":
+                            pdfs += 1
+                        conn.execute("UPDATE papers SET status='pdf', reason=? WHERE id=?",
+                                     (why, pid))
+                    else:
+                        conn.execute("UPDATE papers SET status=?, reason=? WHERE id=?",
+                                     (outcome, why, pid))
+            conn.commit()
+            entry = {"found": len(recs), "new": fresh, "pdf": pdfs,
+                     "truncated": truncated}
+            if truncated:
+                # 预算截断：不标记完成，下次继续补这个分片的剩余 PDF
+                log("%s %s 达到单轮上限，剩余 PDF 留待下次"
+                    % (name, lo.strftime("%Y-%m")))
+            else:
+                done[key] = entry
+            totals["new"] += fresh
+            totals["pdf"] += pdfs
+            totals["chunks"] += 1
+            lib.write_state("harvest.json", state)
+            print("  %-9s %s  %4d 条  新增 %3d  PDF %3d" % (name, lo.strftime("%Y-%m"), len(recs), fresh, pdfs))
+
         try:
+            limit = 2000 if name == "arxiv" else 0
+            failed = []
             for lo, hi in chunk_iter(start, end, args.chunk):
                 key = "%s:%s" % (name, lo.strftime("%Y%m%d"))
                 if key in done and not args.force:
                     totals["skipped"] += 1
                     continue
-                limit = 2000 if name == "arxiv" else 0
                 try:
                     recs = adapter(lib, http, lo, limit, until=hi)
                 except Exception as exc:
                     log("%s %s 失败: %s" % (name, lo.strftime("%Y-%m"), exc))
+                    failed.append((lo, hi))
                     continue
-                fresh = pdfs = 0
-                truncated = False
-                for rec in recs:
-                    pid, is_new = upsert(conn, rec)
-                    if is_new:
-                        fresh += 1
-                        write_sidecar(lib, pid, rec)
-                    want_pdf = policy == "all" or policy == name
-                    if pdf_budget and totals["pdf"] + pdfs >= pdf_budget:
-                        want_pdf = False
-                        truncated = True
-                    if want_pdf and rec.get("pdf_url"):
-                        rel, outcome, why = download_pdf(
-                            lib, http, conn, pid, rec,
-                            float((lib.cfg.get(name) or {}).get("pdf_delay", 1.0)),
-                            int(lib.cfg.get("max_pdf_mb", 60)))
-                        if outcome == "pdf":
-                            if why != "cached":
-                                pdfs += 1
-                            conn.execute("UPDATE papers SET status='pdf', reason=? WHERE id=?",
-                                         (why, pid))
-                        else:
-                            conn.execute("UPDATE papers SET status=?, reason=? WHERE id=?",
-                                         (outcome, why, pid))
-                conn.commit()
-                entry = {"found": len(recs), "new": fresh, "pdf": pdfs,
-                         "truncated": truncated}
-                if truncated:
-                    # 预算截断：不标记完成，下次继续补这个分片的剩余 PDF
-                    log("%s %s 达到单轮上限，剩余 PDF 留待下次"
-                        % (name, lo.strftime("%Y-%m")))
-                else:
-                    done[key] = entry
-                totals["new"] += fresh
-                totals["pdf"] += pdfs
-                totals["chunks"] += 1
-                lib.write_state("harvest.json", state)
-                print("  %-9s %s  %4d 条  新增 %3d  PDF %3d" % (name, lo.strftime("%Y-%m"), len(recs), fresh, pdfs))
+                process_chunk(lo, recs)
+            # 轮末重试：429 类失败在跑完整轮的退避/下载之后多半已解除
+            for lo, hi in failed:
+                if pdf_budget and totals["pdf"] >= pdf_budget:
+                    log("%s 轮末重试 %d 个失败分片：已达单轮上限，留待下次" % (name, len(failed)))
+                    break
+                log("%s %s 轮末重试…" % (name, lo.strftime("%Y-%m")))
+                try:
+                    recs = adapter(lib, http, lo, limit, until=hi)
+                except Exception as exc:
+                    log("%s %s 重试仍失败: %s（留待下次）" % (name, lo.strftime("%Y-%m"), exc))
+                    continue
+                process_chunk(lo, recs)
         finally:
             lib.cfg[name] = saved_cfg
         conn.commit()

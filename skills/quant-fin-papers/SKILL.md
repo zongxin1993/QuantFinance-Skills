@@ -136,6 +136,7 @@ quantpapers.py harvest --start 2010-01-01 --end 2026-11-04 --sources crossref --
 
 - **分片**：`--chunk month|quarter|year`，默认按月。分片是为了绕开各平台的深翻页上限。
 - **断点续跑**：进度记在 `state/harvest.json`（键形如 `arxiv:20100101`），重跑自动跳过已完成的片，`--force` 强制重跑。
+- **轮末重试**：某月的抓取失败（如 429）不会立刻放弃——先记下，等整轮其它月份跑完（限速多半已解除）再重试一次；仍失败才留待下一轮。
 - **逐年补齐**：`harvest --next --sources arxiv --pdf arxiv --max-pdf 400` 自动定位最早的未完成年份、只跑该年的一轮（预算用完即停，未完成月份不标记完成），适合每天定时跑一条命令逐年推进。
 - **单轮上限**：`--max-pdf N`。预算用尽后仍继续收元数据，只是不再下 PDF——这是"不一次性跑死"的关键。
 - **PDF 策略**：`--pdf none`（默认，最快）/ `all` / 指定源名（如 `arxiv`）。
@@ -225,6 +226,7 @@ scripts/install_schedule.sh --print-cron   --hour 8 --minute 30 --root /abs/path
 | `挂载失败(rc=13/EACCES)` | 账号密码不对或无权访问该共享；先 `security add-internet-password -s <ip> -a <user> -w` 存密码 |
 | `挂载失败(rc=68) server connection failed` | IP 不通或 445 端口被挡；先在 Finder「前往→连接服务器」试 `smb://ip/share` |
 | `✗ 已挂载但目录不可写` | 多半是 NAS 休眠/重启后的**僵死挂载**（mount 列表里还在，读写已失效）：跑 `storage --ensure` 自动强制卸载重挂；`fetch`/`harvest` 启动时也会自愈一次。若重挂后仍不可写，才是真只读导出（Samba `read only = yes`）或账号无写权限 |
+| `无法创建挂载点 /Volumes/<share>（Errno 13）` | 重启后挂载点目录整个消失、普通用户无权补建。1.1.1 起 macOS 会自动走 Finder 连接兜底（`open smb://<ip>/<share>`，用钥匙串凭据，约 10 秒挂上）；仍失败才需手动在 Finder「前往→连接服务器」连一次 |
 | `未找到资料库配置` | 先 `init`，或检查 `--root` 是否指向含 `config.json` 的目录 |
 | `HTTP Error 429` | 限速会自动指数退避（默认按 `Retry-After`，否则 30/60/120 秒）；某源仍失败时它的游标不推进，第二天自动重扫补回。arXiv 通告北京时间 09:00 生效、索引常滞后 1-2 小时，定时任务放 09:30 之后更稳 |
 | 大量 403 | 出版商付费墙，会自动跳过并标 `closed`；只想留元数据就 `--set download_pdf=false` |
