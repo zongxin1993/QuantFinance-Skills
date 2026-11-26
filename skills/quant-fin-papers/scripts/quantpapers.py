@@ -52,7 +52,7 @@ STRONG_FINANCE_RE = re.compile(
     r"econometric\w*|backtest\w*|alpha signal\w*)\b",
     re.IGNORECASE)
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 DEFAULT_ROOT_NAME = "quant-finance-library"
 ARXIV_API = "https://export.arxiv.org/api/query"
 ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -117,13 +117,34 @@ DEFAULT_CONFIG = {
         ],
     },
     "openalex": {"enabled": False, "api_key": "", "max_results": 25},
-    "eastmoney": {"enabled": True, "qtypes": [0, 1, 2], "page_size": 50, "max_pages": 3},
+    "eastmoney": {
+        "enabled": True, "qtypes": [0, 1, 2], "page_size": 50, "max_pages": 3,
+        # 历史回补（harvest --next）专用：接口最早只到 2017 年初；
+        # include_title 为标题关键词过滤（大小写不敏感），列表照常翻页扫描，只保留命中标题的条目。
+        "backfill": {
+            "start_year": 2017,
+            "max_pages": 60,
+            "include_title": [
+                "量化", "因子", "alpha", "barra", "择时", "风险模型", "指数增强",
+                "金工", "机器学习", "深度学习", "强化学习", "神经网络", "随机森林",
+                "xgboost", "lightgbm", "决策树", "支持向量", "遗传算法", "遗传规划",
+                "文本挖掘", "情感分析", "nlp", "智能投资", "选股模型",
+            ],
+        },
+    },
     "cninfo": {
         "enabled": True,
         "columns": ["szse"],
         "categories": ["ndbg"],
         "page_size": 30,
         "max_pages": 2,
+        # 历史回补：年报正文全量；排除摘要/英文版/已取消，省一半以上体积。
+        # max_pages=300：年报季单月单板块可近 9000 条，需深翻页（接口按 pageSize 30 返回）。
+        "backfill": {
+            "start_year": 2010,
+            "max_pages": 300,
+            "exclude_title": ["摘要", "英文版", "已取消"],
+        },
     },
     "unpaywall": {"enabled": True, "max_lookups": 40},
     "digest": {"top_per_source": 15},
@@ -1988,14 +2009,20 @@ def cmd_harvest(args):
         name = names[0]
         args.chunk = "month"
         now = now_utc()
+        # 源级回补起点（如 eastmoney 接口最早只到 2017），不早于命令行 --start
+        bf_start = int(((lib.cfg.get(name) or {}).get("backfill") or {})
+                       .get("start_year") or 0)
+        first_year = max(start.year, bf_start) if bf_start else start.year
+        if first_year > start.year:
+            print("note: %s 历史数据最早 %d 年，回补从该年起" % (name, first_year))
         target = None
-        for y in range(start.year, min(end.year, now.year) + 1):
+        for y in range(first_year, min(end.year, now.year) + 1):
             months = range(1, now.month + 1) if y == now.year else range(1, 13)
             if not all(("%s:%04d%02d01" % (name, y, m)) in done for m in months):
                 target = y
                 break
         if target is None:
-            print("%s %d-%d 月已全部回采完成，无需补采" % (name, start.year, min(end.year, now.year)))
+            print("%s %d-%d 月已全部回采完成，无需补采" % (name, first_year, min(end.year, now.year)))
             conn.close()
             return 0
         next_year = target
@@ -2004,26 +2031,47 @@ def cmd_harvest(args):
         print("next: %s %d 年尚未完成，本轮从该年开始（预算 %s 篇）"
               % (name, target, pdf_budget if pdf_budget else "不限"))
 
-    totals = {"new": 0, "pdf": 0, "chunks": 0, "skipped": 0}
+    totals = {"new": 0, "pdf": 0, "chunks": 0, "skipped": 0, "filtered": 0}
     for name in names:
         adapter = ADAPTERS.get(name)
         if adapter is None:
             log("跳过未知源 %s" % name)
             continue
         saved_cfg = dict(lib.cfg.get(name) or {})
-        # 历史回采要深翻页
+        # 历史回采要深翻页：命令行 --max-pages 与源级 backfill.max_pages 取大者
         lib.cfg.setdefault(name, {})
-        lib.cfg[name]["max_pages"] = int(args.max_pages)
+        bf = lib.cfg[name].get("backfill") or {}
+        mp = int(args.max_pages)
+        if bf.get("max_pages"):
+            mp = max(mp, int(bf["max_pages"]))
+        lib.cfg[name]["max_pages"] = mp
         if name == "eastmoney":
             lib.cfg[name]["page_size"] = 100
         if name == "crossref" and args.per_journal:
             lib.cfg[name]["per_journal"] = int(args.per_journal)
+        # 回补期标题过滤：列表照常抓取扫描，只保留命中 include_title / 未命中 exclude_title 的条目
+        # include 关键词按正则编译，"量化"自动加负向后顾，避免误命中"轻量化"等
+        def _inc_pat(word):
+            return re.compile("(?<!轻)量化".join(re.escape(p) for p in re.split("量化", word)))
+        inc_kw = [_inc_pat(str(k).lower()) for k in (bf.get("include_title") or [])]
+        exc_kw = [str(k).lower() for k in (bf.get("exclude_title") or [])]
 
         def process_chunk(lo, recs):
             """入库 + 下载一个分片；返回是否因预算截断未完成（不标记完成）。"""
             key = "%s:%s" % (name, lo.strftime("%Y%m%d"))
             fresh = pdfs = 0
             truncated = False
+            if inc_kw or exc_kw:
+                kept = []
+                for rec in recs:
+                    t = (rec.get("title") or "").lower()
+                    if inc_kw and not any(p.search(t) for p in inc_kw):
+                        continue
+                    if exc_kw and any(k in t for k in exc_kw):
+                        continue
+                    kept.append(rec)
+                totals["filtered"] += len(recs) - len(kept)
+                recs = kept
             for rec in recs:
                 pid, is_new = upsert(conn, rec)
                 if is_new:
@@ -2093,8 +2141,9 @@ def cmd_harvest(args):
         conn.commit()
 
     conn.close()
-    print("回采完成：处理 %d 个分片，跳过 %d，新增 %d 条，下载 %d 篇"
-          % (totals["chunks"], totals["skipped"], totals["new"], totals["pdf"]))
+    print("回采完成：处理 %d 个分片，跳过 %d，新增 %d 条，下载 %d 篇%s"
+          % (totals["chunks"], totals["skipped"], totals["new"], totals["pdf"],
+             "，标题过滤掉 %d 条" % totals["filtered"] if totals["filtered"] else ""))
     if next_year is not None and len(names) == 1:
         months_done = sum(1 for m in range(1, 13)
                           if ("%s:%04d%02d01" % (names[0], next_year, m)) in done)
@@ -2109,6 +2158,7 @@ def cmd_harvest(args):
         "chunks": totals["chunks"], "skipped": totals["skipped"],
         "new": totals["new"], "pdf": totals["pdf"],
         "budget": pdf_budget or None,
+        "filtered": totals["filtered"] or None,
     })
     return 0
 

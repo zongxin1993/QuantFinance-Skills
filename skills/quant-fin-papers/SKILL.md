@@ -126,7 +126,7 @@ python3 scripts/quantpapers.py disconnect
 ```bash
 # 补一年（推荐姿势：一次一年，别一口气跑十六年）
 quantpapers.py harvest --start 2010-01-01 --end 2010-12-31 \
-    --sources arxiv --pdf all --max-pdf 400
+    --sources arxiv --pdf all --max-pdf 800
 
 # 只补元数据，不下 PDF
 quantpapers.py harvest --start 2010-01-01 --end 2026-11-04 --sources crossref --pdf none --chunk year
@@ -137,9 +137,25 @@ quantpapers.py harvest --start 2010-01-01 --end 2026-11-04 --sources crossref --
 - **分片**：`--chunk month|quarter|year`，默认按月。分片是为了绕开各平台的深翻页上限。
 - **断点续跑**：进度记在 `state/harvest.json`（键形如 `arxiv:20100101`），重跑自动跳过已完成的片，`--force` 强制重跑。
 - **轮末重试**：某月的抓取失败（如 429）不会立刻放弃——先记下，等整轮其它月份跑完（限速多半已解除）再重试一次；仍失败才留待下一轮。
-- **逐年补齐**：`harvest --next --sources arxiv --pdf arxiv --max-pdf 400` 自动定位最早的未完成年份、只跑该年的一轮（预算用完即停，未完成月份不标记完成），适合每天定时跑一条命令逐年推进。
+- **逐年补齐**：`harvest --next --sources arxiv --pdf arxiv --max-pdf 800` 自动定位最早的未完成年份、只跑该年的一轮（预算用完即停，未完成月份不标记完成），适合每天定时跑一条命令逐年推进。`--next` 会尊重源级 `backfill.start_year`（如东财自动从 2017 起，跳过空跑的 2010–2016）。
 - **单轮上限**：`--max-pdf N`。预算用尽后仍继续收元数据，只是不再下 PDF——这是"不一次性跑死"的关键。
 - **PDF 策略**：`--pdf none`（默认，最快）/ `all` / 指定源名（如 `arxiv`）。
+
+### 回补期标题过滤（backfill）
+
+部分源的历史数据量极大，直接全量回补不划算。在配置的源节里加 `backfill` 块，**只对 harvest 路径生效**（日常 `fetch` 增量不受影响）：
+
+```json
+"eastmoney": { "backfill": { "start_year": 2017, "max_pages": 60,
+    "include_title": ["量化", "因子", "机器学习", "..."] } },
+"cninfo":    { "backfill": { "start_year": 2010, "max_pages": 300,
+    "exclude_title": ["摘要", "英文版", "已取消"] } }
+```
+
+- `include_title`：只保留标题命中任一关键词的条目（列表仍全量翻页扫描，过滤发生在入库前，被滤掉的计入台账 `filtered` 字段）。内置默认已把东财研报按量化关键词收敛（东财接口不支持服务端关键词，只能本地过滤）；`量化` 自动带负向后顾，不会误命中"轻量化"。
+- `exclude_title`：标题命中即丢弃（巨潮年报排除摘要/英文版/已取消，能省一半以上下载量）。
+- `max_pages`：回补期深翻页下限（与命令行 `--max-pages` 取大者）。东财 pageSize=100×60 页；巨潮接口 pageSize 上限 30，年报季单月单板块近 9 000 条，需 300 页。
+- 默认已内置上述两块配置（脚本 `DEFAULT_CONFIG`），config.json 里可不写。
 
 各源实际能回溯到哪一年（实测，别照抄论文里的说法）：
 
