@@ -58,7 +58,7 @@ python3 scripts/quantpapers.py digest --root /abs/path/quant-finance-library --p
 | `sample` | 每源取最新 N 条并下载，用于验收 | `--per-source`、`--sources`、`--no-pdf` |
 | `list` | 最近入库列表 | `--query 关键词`、`--limit` |
 | `stats` | 总量、按源统计、最近运行记录 | — |
-| `verify` | 校验索引与挂载点上的 PDF 是否对得上 | — |
+| `verify` | 校验索引与挂载点上的 PDF 是否对得上 | `--deep` 逐个查头(`%PDF`)尾(`%%EOF`)揪截断文件；`--fix` 配合 `--deep`：坏文件删除并打回 `failed`，下一轮 `backfill` 自动重下（截断 PDF 只判存在的话会永远以 `status='pdf'` 潜伏） |
 | `sync` | rsync 到另一个远端（存储已是 SMB 时通常不需要） | `--target user@host:/path/` |
 | `config` | 查看/修改配置 | `--set crossref.per_journal=25` |
 

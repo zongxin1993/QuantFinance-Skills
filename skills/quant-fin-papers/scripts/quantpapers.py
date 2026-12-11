@@ -52,7 +52,7 @@ STRONG_FINANCE_RE = re.compile(
     r"econometric\w*|backtest\w*|alpha signal\w*)\b",
     re.IGNORECASE)
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 DEFAULT_ROOT_NAME = "quant-finance-library"
 ARXIV_API = "https://export.arxiv.org/api/query"
 ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -1196,11 +1196,19 @@ def download_pdf(lib, http, conn, pid, rec, delay, max_mb):
         return "", "failed", "not_pdf"
     if len(data) > max_mb * 1024 * 1024:
         return "", "closed", "too_large"
+    if not data.rstrip().endswith(b"%%EOF"):
+        # 头部像 PDF 但缺 %%EOF 尾：截断响应。不拦下会以 status='pdf' 长期潜伏，
+        # backfill/verify 都只判文件存在，永不自愈
+        return "", "failed", "truncated_pdf"
     tmp = path + ".part"
     try:
         with open(tmp, "wb") as fh:
             fh.write(data)
         os.replace(tmp, path)
+        if os.path.getsize(path) != len(data):
+            # 挂载的 SMB 断连时会静默截短写入
+            os.remove(path)
+            return "", "failed", "size_mismatch"
     except OSError as exc:
         return "", "failed", "write:%s" % exc
     strip_mac_metadata(path, lib.storage_root())
@@ -2284,29 +2292,69 @@ def cmd_stats(args):
     return 0
 
 
+def _pdf_truncated(path):
+    """头尾完整性检查。返回 None=完整，否则 not_pdf/truncated/unreadable。"""
+    try:
+        size = os.path.getsize(path)
+        if size < 1024:
+            return "not_pdf"
+        with open(path, "rb") as fh:
+            if fh.read(8)[:4] != b"%PDF":
+                return "not_pdf"
+            fh.seek(max(0, size - 32))
+            return None if b"%%EOF" in fh.read(32) else "truncated"
+    except OSError:
+        return "unreadable"
+
+
 def cmd_verify(args):
     lib = Library(resolve_root(args))
     lib.load()
     conn = lib.connect()
-    rows = conn.execute("SELECT id, title, pdf_path FROM papers").fetchall()
-    missing, ok = [], 0
+    total = conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
+    rows = conn.execute(
+        "SELECT id, title, pdf_path FROM papers WHERE pdf_path <> ''").fetchall()
+    if getattr(args, "limit", 0):
+        rows = rows[: args.limit]
+    deep = getattr(args, "deep", False)
+    fix = bool(getattr(args, "fix", False)) and deep
+    if getattr(args, "fix", False) and not deep:
+        print("--fix 需要配合 --deep 使用")
+        return 2
+    missing, bad, ok = [], [], 0
     for row in rows:
-        if not row["pdf_path"]:
+        path = lib.pdf_abs(row["pdf_path"])
+        if not os.path.isfile(path):
+            missing.append((row["id"], row["title"], "missing"))
+            if fix:
+                conn.execute("UPDATE papers SET status='failed', pdf_path='', "
+                             "reason='verify_missing' WHERE id=?", (row["id"],))
             continue
-        if os.path.isfile(lib.pdf_abs(row["pdf_path"])):
-            ok += 1
-        else:
-            missing.append(row["title"])
-    total = len(rows)
+        why = _pdf_truncated(path) if deep else None
+        if why:
+            bad.append((row["id"], row["title"], why))
+            if fix:
+                conn.execute("UPDATE papers SET status='failed', pdf_path='', "
+                             "reason=? WHERE id=?", ("verify_" + why, row["id"]))
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            continue
+        ok += 1
+    conn.commit()
     conn.close()
     print("索引条目: %d" % total)
     print("PDF 正常: %d" % ok)
     if missing:
-        print("PDF 缺失: %d" % len(missing))
-        for title in missing[:10]:
+        print("PDF 缺失: %d%s" % (len(missing), "（已打回 failed）" if fix else ""))
+        for _id, title, _w in missing[:10]:
             print("  - %s" % clean_text(title, 90))
-        return 1
-    return 0
+    if deep and bad:
+        print("PDF 损坏/截断: %d%s" % (len(bad), "（已删除并打回 failed）" if fix else ""))
+        for _id, title, why in bad[:10]:
+            print("  - [%s] %s" % (why, clean_text(title, 80)))
+    return 1 if (missing or bad) else 0
 
 
 def cmd_sync(args):
@@ -2428,6 +2476,11 @@ def build_parser():
 
     p = sub.add_parser("verify", help="校验索引与 PDF 完整性")
     _root_arg(p)
+    p.add_argument("--deep", action="store_true",
+                   help="逐个 PDF 检查头(%%PDF)尾(%%%%EOF)，揪出截断文件")
+    p.add_argument("--limit", type=int, default=0, help="只校验前 N 个（配合 --deep）")
+    p.add_argument("--fix", action="store_true",
+                   help="配合 --deep：坏文件删除并打回 status=failed，交给 backfill 重下")
     p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("sync", help="rsync 同步到远端服务器")
