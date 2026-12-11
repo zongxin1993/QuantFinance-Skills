@@ -52,7 +52,7 @@ STRONG_FINANCE_RE = re.compile(
     r"econometric\w*|backtest\w*|alpha signal\w*)\b",
     re.IGNORECASE)
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 DEFAULT_ROOT_NAME = "quant-finance-library"
 ARXIV_API = "https://export.arxiv.org/api/query"
 ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -305,6 +305,12 @@ class Library:
             with open(self.config_path, "r", encoding="utf-8") as fh:
                 user_cfg = json.load(fh)
             self.cfg = deep_merge(json.loads(json.dumps(DEFAULT_CONFIG)), user_cfg)
+        # index.db 可随资料归档放在存储目录下（storage.index_db，相对路径基于 storage root）
+        idx = (((self.cfg or {}).get("storage") or {}).get("index_db") or "").strip()
+        if idx:
+            if not os.path.isabs(idx):
+                idx = os.path.join(self.storage_root(), idx)
+            self.db_path = os.path.abspath(os.path.expanduser(idx))
         return self.cfg
 
     def save(self):

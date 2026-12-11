@@ -18,7 +18,7 @@ PDF 可以放在本地，也可以挂载 SMB 共享（NAS）后按来源分目�
 
 ## 四条铁律
 
-1. **索引在本地，文档在存储**：`index.db`、`digests/`、`state/` 永远在 `--root` 本地目录下；PDF 落在 `storage.root`，可以是 SMB 挂载点。**不要把 SQLite 放到 SMB 上**，会锁坏。
+1. **索引默认本地，可随文档入存储**：`digests/`、`state/` 永远在 `--root` 本地目录下；PDF 落在 `storage.root`，可以是 SMB 挂载点。`index.db` 默认也在 `--root`，但可设 `storage.index_db`（相对路径基于 `storage.root`）把它移到存储目录（如 SMB）与文档同处——前提：**同一时刻只有一个客户端读写它**（journal_mode=delete，单写入者安全），断挂时任务会失败退出，恢复后重跑即可。
 2. **先 `connect` 再 `fetch`**：存储类型是 `smb` 时，`fetch` 会按 `storage.auto_mount` 自动挂载，挂不上会直接失败退出，不会偷偷写到本地。
 3. **文件名按来源分目录**：论文是 `<存储根>/<源名>/<年份>/<id>.pdf`，研报/公告因为量大，多一层月份：`eastmoney/2026/11/em_AP…pdf`、`cninfo/2026/10/cn_…pdf`。
 4. **不要手改 `index.db`**；改配置用 `config --set`，重来就换 `--root`。
@@ -103,9 +103,9 @@ python3 scripts/quantpapers.py disconnect
 ├── cninfo/2026/10/cn_1225649682.pdf
 └── openalex/...
 
-<library root>/                 # 索引永远在本地
+<library root>/                 # 状态与配置永远在本地
 ├── config.json
-├── index.db
+├── index.db                     # 默认在此；可经 storage.index_db 移到存储目录与 PDF 同处
 ├── papers/<年>/<id>.json
 ├── digests/YYYY-MM-DD.md
 ├── state/{last_run,last_digest}.json
