@@ -52,7 +52,7 @@ STRONG_FINANCE_RE = re.compile(
     r"econometric\w*|backtest\w*|alpha signal\w*)\b",
     re.IGNORECASE)
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 DEFAULT_ROOT_NAME = "quant-finance-library"
 ARXIV_API = "https://export.arxiv.org/api/query"
 ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -1179,6 +1179,9 @@ def download_pdf(lib, http, conn, pid, rec, delay, max_mb):
         return "", "failed", "mkdir:%s" % exc
 
     if os.path.isfile(path) and os.path.getsize(path) > 1024:
+        # 回写 pdf_path：行被 verify --fix 打回后若旧文件仍在，cached 分支
+        # 不回写会让 pdf_path 永久为空，孤儿扫描会把它当无主流文件
+        conn.execute("UPDATE papers SET pdf_path=? WHERE id=?", (rel, pid))
         return rel, "pdf", "cached"
 
     try:
