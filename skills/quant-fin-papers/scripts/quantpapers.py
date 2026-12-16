@@ -1199,9 +1199,10 @@ def download_pdf(lib, http, conn, pid, rec, delay, max_mb):
         return "", "failed", "not_pdf"
     if len(data) > max_mb * 1024 * 1024:
         return "", "closed", "too_large"
-    if not data.rstrip().endswith(b"%%EOF"):
-        # 头部像 PDF 但缺 %%EOF 尾：截断响应。不拦下会以 status='pdf' 长期潜伏，
-        # backfill/verify 都只判文件存在，永不自愈
+    if b"%%EOF" not in data[-128:]:
+        # 头部像 PDF 但尾部 128B 窗口内无 %%EOF：截断响应。不拦下会以 status='pdf' 长期潜伏，
+        # backfill/verify 都只判文件存在，永不自愈。窗口放宽而非 endswith：
+        # cninfo 等站在 %%EOF 后追加水印哈希，endswith 会把完整文件误判为截断。
         return "", "failed", "truncated_pdf"
     tmp = path + ".part"
     try:
@@ -2304,8 +2305,10 @@ def _pdf_truncated(path):
         with open(path, "rb") as fh:
             if fh.read(8)[:4] != b"%PDF":
                 return "not_pdf"
-            fh.seek(max(0, size - 32))
-            return None if b"%%EOF" in fh.read(32) else "truncated"
+            # 尾部窗口放宽到 128B：cninfo 等站在 %%EOF 之后追加水印哈希/换行，
+            # 32B 窗口会误报 truncated（文件实际完整，Content-Length 一致）。
+            fh.seek(max(0, size - 128))
+            return None if b"%%EOF" in fh.read(128) else "truncated"
     except OSError:
         return "unreadable"
 
